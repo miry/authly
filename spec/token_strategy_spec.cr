@@ -34,6 +34,24 @@ module Authly
         Authly.config.token_strategy = original_strategy
       end
 
+      it "redeems JWT refresh tokens" do
+        original_strategy = Authly.config.token_strategy
+        Authly.config.token_store = InMemoryStore.new
+        Authly.config.token_strategy = :jwt
+        begin
+          token = AccessToken.new(client_id, scope, subject: "john")
+
+          refreshed = Authly.access_token("refresh_token",
+            client_id: client_id, client_secret: "secret", refresh_token: token.refresh_token.not_nil!)
+
+          refreshed.sub.should eq "john"
+          Authly.jwt_decode(refreshed.access_token).first["cid"].should eq client_id
+          Authly.jwt_decode(refreshed.refresh_token.not_nil!).first["token_type"].should eq "refresh_token"
+        ensure
+          Authly.config.token_strategy = original_strategy
+        end
+      end
+
       it "validates JWT tokens correctly" do
         original_strategy = Authly.config.token_strategy
         Authly.config.token_strategy = :jwt
@@ -86,6 +104,24 @@ module Authly
         end
 
         Authly.config.token_strategy = original_strategy
+      end
+
+      it "generates opaque refresh tokens" do
+        original_strategy = Authly.config.token_strategy
+        original_store = Authly.config.token_store
+        Authly.config.token_strategy = :opaque
+        Authly.config.token_store = InMemoryStore.new
+        begin
+          token = AccessToken.new(client_id, scope, subject: "john")
+
+          token.refresh_token.not_nil!.should match(/^[a-f0-9]{64}$/)
+          expect_raises(JWT::DecodeError) do
+            Authly.jwt_decode(token.refresh_token.not_nil!)
+          end
+        ensure
+          Authly.config.token_strategy = original_strategy
+          Authly.config.token_store = original_store
+        end
       end
 
       it "stores opaque token metadata" do

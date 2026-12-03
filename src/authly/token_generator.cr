@@ -120,7 +120,27 @@ module Authly
     end
 
     def generate_refresh_token(client_id : String, jti : String) : String
+      generate_refresh_token(client_id, jti, "")
+    end
+
+    # A refresh token that remembers who it was issued for, so the access token a refresh
+    # produces is about the same subject.
+    def generate_refresh_token(client_id : String, jti : String, sub : String) : String
       Random::Secure.hex(32)
+    end
+
+    # A refresh token bound to the client it was issued to (`cid`), carrying the scope of the grant
+    # (`scope`) and the id of the rotation family it belongs to (`fid`). Refreshing requires all three, so
+    # a generator that does not override this method issues refresh tokens that cannot be redeemed.
+    def generate_refresh_token(client_id : String, jti : String, sub : String, scope : String, family : String) : String
+      generate_refresh_token(client_id, jti, sub)
+    end
+
+    # The same, ending with the family: `family_expires_at` is when the sign-in that began the family stops being
+    # renewable (`fexp`, from `Configuration#refresh_absolute_ttl`), and no token of the family may outlive it. A
+    # generator that does not override this method loses that limit.
+    def generate_refresh_token(client_id : String, jti : String, sub : String, scope : String, family : String, family_expires_at : Time) : String
+      generate_refresh_token(client_id, jti, sub, scope, family)
     end
 
     def store_token_metadata(jti : String, client_id : String, scope : String, sub : String, expires_at : Time, cert_thumbprint : String? = nil)

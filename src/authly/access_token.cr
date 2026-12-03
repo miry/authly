@@ -11,6 +11,9 @@ module Authly
     getter access_token : String
     getter token_type : String = "Bearer"
     getter scope : String
+    # Scope the refresh token keeps granting, when different from access token's scope
+    @[JSON::Field(ignore: true)]
+    getter refresh_scope : String
     # Lifetime in seconds, as RFC 6749 section 5.1 defines `expires_in`.
     getter expires_in : Int64
     # Absolute expiry as a Unix timestamp (the `exp` claim).
@@ -41,18 +44,23 @@ module Authly
       raise ArgumentError.new("Expiration must be in the future") unless @expires_in > 0
       @sub = subject || Random::Secure.hex(32)
       @jti = Random::Secure.hex(32)
+      @refresh_scope = refresh_scope || @scope
       generator = TokenGeneratorFactory.create
       @access_token = generator.generate_access_token(@client_id, @scope, sub, @jti, cert_thumbprint, options, issued_at, expiry)
 
       refresh_jti = Random::Secure.hex(32)
+      refresh_sub = subject || @client_id
+      refresh_family = family || Random::Secure.hex(16)
+      refresh_family_expires_at = family_expires_at || Authly.config.refresh_absolute_ttl.from_now
       if options ? options.issue_refresh? : Authly.config.issue_refresh_tokens?
         @refresh_token = generator.generate_refresh_token(
-          @client_id, refresh_jti, subject || @client_id, refresh_scope || @scope, family || Random::Secure.hex(16),
-          family_expires_at || Authly.config.refresh_absolute_ttl.from_now)
+          @client_id, refresh_jti, refresh_sub, @refresh_scope, refresh_family,
+          refresh_family_expires_at)
       end
 
       if Authly.config.token_strategy == :opaque
-        store_opaque_metadata(issued_at, expiry, cert_thumbprint, options, refresh_jti)
+        store_opaque_metadata(issued_at, expiry, cert_thumbprint, options, refresh_jti,
+          refresh_sub, refresh_family, refresh_family_expires_at)
       else
         # For JWT tokens, no need to store metadata (self-contained)
         generator.store_token_metadata(@jti, @client_id, @scope, sub, expiry, cert_thumbprint)
@@ -60,7 +68,8 @@ module Authly
     end
 
     # Store metadata for opaque tokens (use access_token as key)
-    private def store_opaque_metadata(issued_at : Time, expires_at : Time, cert_thumbprint : String?, options : IssuanceOptions?, refresh_jti : String)
+    private def store_opaque_metadata(issued_at : Time, expires_at : Time, cert_thumbprint : String?, options : IssuanceOptions?,
+                                      refresh_jti : String, refresh_sub : String, refresh_family : String, refresh_family_expires_at : Time)
       access_payload = {} of String => (String | Int64 | Bool | Float64)
       access_payload["cid"] = @client_id
       access_payload["scope"] = @scope
@@ -86,14 +95,20 @@ module Authly
       Authly.config.token_store.store(@access_token, access_payload)
 
       if refresh = @refresh_token
-        # Store refresh token metadata for opaque tokens
+        # Store refresh token metadata for opaque tokens. The refresh grant resolves these claims from
+        # the store instead of decoding the token, so every claim it validates must be here.
         refresh_payload = {} of String => (String | Int64 | Bool | Float64)
         refresh_payload["cid"] = @client_id
-        refresh_payload["sub"] = @client_id
-        refresh_payload["iat"] = Time.utc.to_unix
-        refresh_payload["exp"] = Authly.config.refresh_ttl.from_now.to_unix
+        refresh_payload["sub"] = refresh_sub
+        refresh_payload["iat"] = issued_at.to_unix
+        refresh_payload["exp"] = {issued_at + Authly.config.refresh_ttl, refresh_family_expires_at}.min.to_unix
         refresh_payload["token_type"] = "refresh_token"
         refresh_payload["jti"] = refresh_jti
+        # The replacement keeps the original scope even when this access token was narrowed.
+        refresh_payload["scope"] = @refresh_scope
+        # The family lets rotation and replay revocation cover every token it was rotated into.
+        refresh_payload["fid"] = refresh_family
+        refresh_payload["fexp"] = refresh_family_expires_at.to_unix
         Authly.config.token_store.store(refresh, refresh_payload)
       end
     end

@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- `token_strategy = :opaque` now issues redeemable opaque refresh tokens, with rotation, family revocation, `fexp`,
+  scope narrowing and client binding; refresh tokens remain invalid as bearer tokens.
 - `/oauth/introspect` and `/oauth/revoke`, the paths the discovery document advertises, are served (only `/introspect`
   and `/revoke` were)
 - Specs: the per-example configuration restore now also copies the client list, so `Authly.config.clients << ...` no

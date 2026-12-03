@@ -23,7 +23,7 @@ module Authly
       raise Error.unauthorized_client unless grant_type_authorized?
       claims = decode_claims
       validate!(claims)
-      redeem!(claims["jti"].as_s)
+      redeem!(claims)
       true
     end
 
@@ -58,9 +58,22 @@ module Authly
       Authly.config.token_store.revoke(FAMILY_PREFIX + family, Authly.config.refresh_ttl)
     end
 
+    # The JWT strategy carries the claims in the token; the opaque strategy stores them under the
+    # token string. A token the store does not know is a bad grant, not an outage.
     private def decode_claims : Hash(String, JSON::Any)
-      Authly.jwt_decode(refresh_token).first.as_h
-    rescue
+      if Authly.config.token_strategy == :opaque
+        payload = token_store.fetch(refresh_token)
+        raise Error.invalid_grant unless payload
+        # `Claims.from` normalizes both raw payloads and ones whose values are already `JSON::Any`.
+        Claims.from(payload).payload
+      else
+        Authly.jwt_decode(refresh_token).first.as_h
+      end
+    rescue JWT::DecodeError | KeyError
+      raise Error.invalid_grant
+    rescue Error
+      # `TokenStore` answers an unknown token with `Error.invalid_token`; the grant endpoint says
+      # `invalid_grant` for it. `StoreUnavailable` is not an `Error` and still reaches the caller.
       raise Error.invalid_grant
     end
 
@@ -71,6 +84,10 @@ module Authly
       @original_scope = claims["scope"]?.try(&.as_s?) || raise Error.invalid_grant
       @subject = claims["sub"]?.try(&.as_s?)
       raise Error.invalid_grant if token_store.revoked?(FAMILY_PREFIX + @family)
+      # A JWT is checked for expiry while decoding; an opaque token's stored `exp` has to be checked here.
+      if exp = claims["exp"]?.try(&.as_i64?)
+        raise Error.invalid_grant if Time.utc.to_unix >= exp
+      end
       deadline = family_deadline(claims)
       raise Error.invalid_grant if Time.utc >= deadline
       @family_expires_at = deadline
@@ -94,8 +111,15 @@ module Authly
 
     # Exactly one of several presentations of a token redeems it. A second one means the token leaked
     # (or the client lost the answer): the family is revoked, so neither party keeps a working token.
-    private def redeem!(jti : String)
-      return if token_store.consume(jti)
+    private def redeem!(claims : Hash(String, JSON::Any))
+      # An opaque token is stored under its own string; a JWT is single-use by its `jti`.
+      key =
+        if Authly.config.token_strategy == :opaque
+          refresh_token
+        else
+          claims["jti"]?.try(&.as_s?) || raise Error.invalid_grant
+        end
+      return if token_store.consume(key)
       RefreshToken.revoke_family(@family)
       raise Error.invalid_grant
     end
