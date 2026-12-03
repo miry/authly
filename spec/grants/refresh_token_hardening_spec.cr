@@ -30,6 +30,46 @@ module RefreshSpec
   def self.forged(claims : Hash(String, String | Int64)) : String
     Authly.jwt_encode({"iss" => Authly.config.issuer, "exp" => 1.hour.from_now.to_unix, "jti" => Random::Secure.hex(8)}.merge(claims))
   end
+
+  def self.opaque_token : String
+    Random::Secure.hex(32)
+  end
+
+  # A refresh token the opaque grant reads from the store, carrying every claim it validates.
+  # `fexp` ends the rotation family; `exp` is the lifetime of this token and never outlives `fexp`.
+  def self.store_opaque_refresh(token : String, cid : String = "1", sub : String = "john",
+                                scope : String = "read write", iat : Int64 = Time.utc.to_unix,
+                                exp : Int64 = 1.hour.from_now.to_unix, fexp : Int64 = 1.day.from_now.to_unix,
+                                fid : String = "family-#{Random::Secure.hex(4)}",
+                                jti : String = Random::Secure.hex(16)) : String
+    payload = {} of String => (String | Int64 | Bool | Float64)
+    payload["cid"] = cid
+    payload["sub"] = sub
+    payload["iat"] = iat
+    payload["exp"] = exp
+    payload["token_type"] = "refresh_token"
+    payload["jti"] = jti
+    payload["scope"] = scope
+    payload["fid"] = fid
+    payload["fexp"] = fexp
+    Authly.config.token_store.store(token, payload)
+    token
+  end
+
+  def self.opaque_payload(token : String)
+    Authly.config.token_store.fetch(token)
+  end
+
+  def self.post(path : String, form : Hash(String, String), basic : String? = nil) : Int32
+    headers = HTTP::Headers{"Content-Type" => "application/x-www-form-urlencoded"}
+    headers["Authorization"] = "Basic #{Base64.strict_encode(basic)}" if basic
+    io = IO::Memory.new
+    response = HTTP::Server::Response.new(io)
+    context = HTTP::Server::Context.new(HTTP::Request.new("POST", path, headers, HTTP::Params.encode(form)), response)
+    OAUTH_HANDLER.call(context)
+    response.close
+    response.status_code
+  end
 end
 
 describe "Refresh token hardening" do
@@ -265,6 +305,127 @@ describe "Refresh token hardening" do
       RefreshSpec.rejected(:invalid_scope) { RefreshSpec.refresh(token, client: "shrunk") }
       Authly.config.token_store.revoked?("shrunk-jti").should be_false
       RefreshSpec.refresh(token, client: "shrunk", scope: "read").scope.should eq "read"
+    end
+  end
+
+  describe "with the opaque strategy" do
+    before_each do
+      Authly.config.token_strategy = :opaque
+      Authly.config.token_store = Authly::InMemoryStore.new
+    end
+
+    it "redeems an opaque refresh token once and rotates it" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+      second = RefreshSpec.refresh(first.refresh_token.not_nil!)
+
+      second.access_token.should match(/^[a-f0-9]{64}$/)
+      second.refresh_token.not_nil!.should match(/^[a-f0-9]{64}$/)
+      second.refresh_token.not_nil!.should_not eq first.refresh_token.not_nil!
+      second.sub.should eq "john"
+
+      RefreshSpec.rejected { RefreshSpec.refresh(first.refresh_token.not_nil!) }
+    end
+
+    it "rotates an opaque token again and revokes the family when one is replayed" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+      second = RefreshSpec.refresh(first.refresh_token.not_nil!)
+      third = RefreshSpec.refresh(second.refresh_token.not_nil!)
+
+      third.sub.should eq "john"
+
+      RefreshSpec.rejected { RefreshSpec.refresh(first.refresh_token.not_nil!) }
+      RefreshSpec.rejected { RefreshSpec.refresh(third.refresh_token.not_nil!) }
+    end
+
+    it "refuses an opaque token whose family has ended" do
+      token = RefreshSpec.store_opaque_refresh(
+        RefreshSpec.opaque_token,
+        exp: 1.hour.from_now.to_unix, fexp: 1.minute.ago.to_unix)
+
+      RefreshSpec.rejected { RefreshSpec.refresh(token) }
+    end
+
+    it "refuses an opaque token whose own expiry has passed" do
+      token = RefreshSpec.store_opaque_refresh(
+        RefreshSpec.opaque_token,
+        exp: 1.minute.ago.to_unix, fexp: 1.day.from_now.to_unix)
+
+      RefreshSpec.rejected { RefreshSpec.refresh(token) }
+    end
+
+    it "carries fexp through opaque rotation" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+      fexp = RefreshSpec.opaque_payload(first.refresh_token.not_nil!)["fexp"]
+
+      second = RefreshSpec.refresh(first.refresh_token.not_nil!)
+
+      RefreshSpec.opaque_payload(second.refresh_token.not_nil!)["fexp"].should eq fexp
+    end
+
+    it "caps the stored expiry of an opaque token at the end of its family" do
+      previous = Authly.config.refresh_absolute_ttl
+      Authly.config.refresh_absolute_ttl = 10.minutes
+      begin
+        issued = Authly::AccessToken.new("1", "read write", subject: "john")
+
+        stored = RefreshSpec.opaque_payload(issued.refresh_token.not_nil!)
+        stored["exp"].as(Int64).should eq stored["fexp"].as(Int64)
+      ensure
+        Authly.config.refresh_absolute_ttl = previous
+      end
+    end
+
+    it "narrows the scope of an opaque token on request" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+
+      RefreshSpec.refresh(first.refresh_token.not_nil!, scope: "read").scope.should eq "read"
+    end
+
+    it "refuses an opaque scope the original grant did not have, without consuming the token" do
+      first = Authly::AccessToken.new("1", "read", subject: "john")
+
+      RefreshSpec.rejected(:invalid_scope) do
+        RefreshSpec.refresh(first.refresh_token.not_nil!, scope: "admin")
+      end
+
+      RefreshSpec.refresh(first.refresh_token.not_nil!).scope.should eq "read"
+    end
+
+    it "keeps the original scope in an opaque replacement through a narrowed rotation" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+      narrowed = RefreshSpec.refresh(first.refresh_token.not_nil!, scope: "read")
+
+      RefreshSpec.refresh(narrowed.refresh_token.not_nil!).scope.should eq "read write"
+    end
+
+    it "refuses an opaque refresh token presented by another client, without consuming it" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+
+      RefreshSpec.rejected do
+        RefreshSpec.refresh(first.refresh_token.not_nil!, client: "test_client", secret: "test_secret")
+      end
+
+      RefreshSpec.refresh(first.refresh_token.not_nil!).sub.should eq "john"
+    end
+
+    it "revokes the family of an opaque refresh token and leaves other families alone" do
+      mine = Authly::AccessToken.new("1", "read write", subject: "john")
+      other = Authly::AccessToken.new("1", "read write", subject: "john")
+      second = RefreshSpec.refresh(mine.refresh_token.not_nil!)
+
+      Authly.revoke(mine.refresh_token.not_nil!)
+
+      RefreshSpec.rejected { RefreshSpec.refresh(second.refresh_token.not_nil!) }
+      RefreshSpec.refresh(other.refresh_token.not_nil!).sub.should eq "john"
+    end
+
+    it "revokes an opaque refresh token's family through /revoke" do
+      first = Authly::AccessToken.new("1", "read write", subject: "john")
+      second = RefreshSpec.refresh(first.refresh_token.not_nil!)
+
+      RefreshSpec.post("/revoke", {"token" => first.refresh_token.not_nil!}, basic: "1:secret").should eq 200
+
+      RefreshSpec.rejected { RefreshSpec.refresh(second.refresh_token.not_nil!) }
     end
   end
 

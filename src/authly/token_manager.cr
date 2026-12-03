@@ -113,7 +113,15 @@ module Authly
       @config.token_store
     end
 
+    # Revoking a refresh token ends everything it was rotated into, not only itself (the JWT strategy
+    # does the same from the token's claims).
     def revoke(token)
+      payload = token_store.fetch(token)
+      if payload && refresh_token?(payload)
+        payload["fid"]?.try { |family| RefreshToken.revoke_family(family.to_s) }
+      end
+      token_store.revoke(token)
+    rescue Error
       token_store.revoke(token)
     end
 
